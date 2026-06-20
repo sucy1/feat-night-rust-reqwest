@@ -11,8 +11,9 @@ use std::time::Duration;
 async fn retries_apply_in_scope() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
                 // first req is bad
@@ -148,8 +149,9 @@ async fn highly_concurrent_requests_to_slow_http2_server_with_low_max_concurrent
 async fn retry_client_success_after_retries() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             let attempt = cnt.fetch_add(1, Ordering::Relaxed);
             if attempt < 2 {
@@ -178,8 +180,9 @@ async fn retry_client_success_after_retries() {
 async fn retry_client_exceeds_max_retries() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             cnt.fetch_add(1, Ordering::Relaxed);
             http::Response::builder()
@@ -204,8 +207,9 @@ async fn retry_client_exceeds_max_retries() {
 async fn retry_client_non_retryable_error() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             cnt.fetch_add(1, Ordering::Relaxed);
             http::Response::builder()
@@ -230,8 +234,9 @@ async fn retry_client_non_retryable_error() {
 async fn retry_client_too_many_requests_retryable() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
                 http::Response::builder()
@@ -259,8 +264,9 @@ async fn retry_client_too_many_requests_retryable() {
 async fn retry_client_gateway_timeout_retryable() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
                 http::Response::builder()
@@ -288,8 +294,9 @@ async fn retry_client_gateway_timeout_retryable() {
 async fn retry_client_client_error_not_retried() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             cnt.fetch_add(1, Ordering::Relaxed);
             http::Response::builder()
@@ -314,8 +321,9 @@ async fn retry_client_client_error_not_retried() {
 async fn retry_client_builder_custom_initial_delay() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
                 http::Response::builder()
@@ -351,8 +359,9 @@ async fn retry_client_builder_custom_initial_delay() {
 async fn retry_client_builder_with_jitter() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
                 http::Response::builder()
@@ -386,8 +395,9 @@ async fn retry_client_builder_with_jitter() {
 async fn retry_client_builder_max_delay_caps_backoff() {
     let _ = env_logger::try_init();
     let cnt = Arc::new(AtomicUsize::new(0));
+    let cnt_handle = cnt.clone();
     let server = server::http(move |_req| {
-        let cnt = cnt.clone();
+        let cnt = cnt_handle.clone();
         async move {
             if cnt.fetch_add(1, Ordering::Relaxed) < 3 {
                 http::Response::builder()
@@ -415,4 +425,60 @@ async fn retry_client_builder_max_delay_caps_backoff() {
 
     assert_eq!(resp.status(), 200);
     assert_eq!(cnt.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+#[should_panic(expected = "initial_delay must be greater than zero")]
+fn retry_client_builder_panics_on_zero_initial_delay() {
+    let client = reqwest::Client::new();
+    let _ = reqwest::retry::RetryClient::builder(client)
+        .initial_delay(Duration::ZERO)
+        .build();
+}
+
+#[test]
+#[should_panic(expected = "max_delay")]
+fn retry_client_builder_panics_when_max_delay_less_than_initial() {
+    let client = reqwest::Client::new();
+    let _ = reqwest::retry::RetryClient::builder(client)
+        .initial_delay(Duration::from_secs(5))
+        .max_delay(Duration::from_secs(1))
+        .build();
+}
+
+#[test]
+fn retry_client_builder_allows_equal_initial_and_max_delay() {
+    let client = reqwest::Client::new();
+    let rc = reqwest::retry::RetryClient::builder(client)
+        .initial_delay(Duration::from_millis(100))
+        .max_delay(Duration::from_millis(100))
+        .build();
+    assert_eq!(rc.initial_delay(), Duration::from_millis(100));
+    assert_eq!(rc.max_delay(), Duration::from_millis(100));
+}
+
+#[test]
+fn retry_client_builder_zero_max_retries_is_allowed() {
+    let client = reqwest::Client::new();
+    let rc = reqwest::retry::RetryClient::builder(client)
+        .max_retries(0)
+        .build();
+    assert_eq!(rc.max_retries(), 0);
+}
+
+#[test]
+fn retry_client_new_zero_max_retries_is_allowed() {
+    let client = reqwest::Client::new();
+    let rc = reqwest::retry::RetryClient::new(client, 0);
+    assert_eq!(rc.max_retries(), 0);
+}
+
+#[test]
+fn retry_client_builder_defaults_are_valid() {
+    let client = reqwest::Client::new();
+    let rc = reqwest::retry::RetryClient::builder(client).build();
+    assert_eq!(rc.max_retries(), 3);
+    assert_eq!(rc.initial_delay(), Duration::from_millis(100));
+    assert_eq!(rc.max_delay(), Duration::from_secs(60));
+    assert!(!rc.jitter());
 }

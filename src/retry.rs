@@ -195,7 +195,24 @@ impl RetryClientBuilder {
     }
 
     /// Build the [`RetryClient`] from this configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if:
+    /// - `initial_delay` is zero
+    /// - `max_delay` is less than `initial_delay`
     pub fn build(self) -> RetryClient {
+        assert!(
+            self.initial_delay.as_nanos() > 0,
+            "initial_delay must be greater than zero"
+        );
+        assert!(
+            self.max_delay >= self.initial_delay,
+            "max_delay ({:?}) must be >= initial_delay ({:?})",
+            self.max_delay,
+            self.initial_delay
+        );
+
         RetryClient {
             inner: self.inner,
             max_retries: self.max_retries,
@@ -358,7 +375,13 @@ impl RetryClient {
     fn backoff_duration(&self, attempt: u32) -> Duration {
         let base_millis = self.initial_delay.as_millis() as u64;
         let max_millis = self.max_delay.as_millis() as u64;
-        let exp_millis = base_millis.saturating_mul(1u64 << (attempt - 1));
+
+        if base_millis == 0 {
+            return Duration::ZERO;
+        }
+
+        let shift = (attempt - 1).min(63);
+        let exp_millis = base_millis.saturating_mul(1u64 << shift);
         let capped_millis = exp_millis.min(max_millis);
 
         if self.jitter && capped_millis > 0 {
@@ -370,6 +393,9 @@ impl RetryClient {
 }
 
 fn jittered_duration(max_millis: u64) -> Duration {
+    if max_millis == 0 {
+        return Duration::ZERO;
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
