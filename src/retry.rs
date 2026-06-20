@@ -41,6 +41,9 @@
 //! For a simpler high-level retry wrapper, see [`RetryClient`], which wraps a
 //! [`Client`][crate::Client] with exponential backoff and automatic retries for
 //! common transient HTTP status codes (429, 502, 503, 504).
+//!
+//! Use [`RetryClientBuilder`] to configure the initial delay, maximum delay,
+//! jitter, and retry count.
 
 use std::fmt;
 use std::sync::Arc;
@@ -119,18 +122,116 @@ impl RetryError {
     }
 }
 
-/// A wrapper around a [`Client`] that automatically retries failed requests.
-///
-/// Retries use exponential backoff (100ms, 200ms, 400ms, ...) and are only
-/// attempted for responses with status codes 429, 502, 503, or 504. Other
-/// client errors (4xx) and transport errors are not retried.
+const DEFAULT_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const DEFAULT_MAX_DELAY: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_RETRIES: u32 = 3;
+
+/// A builder for configuring a [`RetryClient`].
 ///
 /// # Example
 ///
 /// ```rust
+/// use std::time::Duration;
+///
 /// # async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 /// let client = reqwest::Client::new();
-/// let retry_client = reqwest::retry::RetryClient::new(client, 3);
+/// let retry_client = reqwest::retry::RetryClient::builder(client)
+///     .max_retries(5)
+///     .initial_delay(Duration::from_millis(200))
+///     .max_delay(Duration::from_secs(30))
+///     .jitter(true)
+///     .build();
+///
+/// let req = retry_client.inner().get("https://example.com").build()?;
+/// let resp = retry_client.execute(req).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct RetryClientBuilder {
+    inner: Client,
+    max_retries: u32,
+    initial_delay: Duration,
+    max_delay: Duration,
+    jitter: bool,
+}
+
+impl RetryClientBuilder {
+    /// Set the maximum number of retry attempts after the initial request.
+    ///
+    /// Defaults to 3. So `max_retries(3)` means up to 4 total requests.
+    pub fn max_retries(mut self, max: u32) -> Self {
+        self.max_retries = max;
+        self
+    }
+
+    /// Set the initial backoff delay before the first retry.
+    ///
+    /// Subsequent retries double this value (exponential backoff).
+    /// Defaults to 100ms.
+    pub fn initial_delay(mut self, delay: Duration) -> Self {
+        self.initial_delay = delay;
+        self
+    }
+
+    /// Set the maximum backoff delay, capping exponential growth.
+    ///
+    /// Defaults to 60 seconds.
+    pub fn max_delay(mut self, delay: Duration) -> Self {
+        self.max_delay = delay;
+        self
+    }
+
+    /// Enable or disable random jitter on the backoff delay.
+    ///
+    /// When enabled, the actual delay on each retry is a random value
+    /// between 0 and the computed backoff, which helps avoid the
+    /// "thundering herd" problem when many clients retry simultaneously.
+    ///
+    /// Defaults to `false`.
+    pub fn jitter(mut self, enable: bool) -> Self {
+        self.jitter = enable;
+        self
+    }
+
+    /// Build the [`RetryClient`] from this configuration.
+    pub fn build(self) -> RetryClient {
+        RetryClient {
+            inner: self.inner,
+            max_retries: self.max_retries,
+            initial_delay: self.initial_delay,
+            max_delay: self.max_delay,
+            jitter: self.jitter,
+        }
+    }
+}
+
+/// A wrapper around a [`Client`] that automatically retries failed requests.
+///
+/// Retries use exponential backoff (default 100ms, 200ms, 400ms, ...) and are
+/// only attempted for responses with status codes 429, 502, 503, or 504. Other
+/// client errors (4xx) and transport errors are not retried.
+///
+/// Use [`RetryClient::builder()`] for full configuration, or
+/// [`RetryClient::new()`] for sensible defaults.
+///
+/// # Example
+///
+/// ```rust
+/// use std::time::Duration;
+///
+/// # async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// let client = reqwest::Client::new();
+///
+/// // Quick start with defaults
+/// let retry_client = reqwest::retry::RetryClient::new(client.clone(), 3);
+///
+/// // Or use the builder for finer control
+/// let retry_client = reqwest::retry::RetryClient::builder(client)
+///     .max_retries(5)
+///     .initial_delay(Duration::from_millis(200))
+///     .jitter(true)
+///     .build();
 ///
 /// let req = retry_client.inner().get("https://example.com").build()?;
 /// let resp = retry_client.execute(req).await?;
@@ -141,15 +242,38 @@ impl RetryError {
 pub struct RetryClient {
     inner: Client,
     max_retries: u32,
+    initial_delay: Duration,
+    max_delay: Duration,
+    jitter: bool,
 }
 
 impl RetryClient {
-    /// Create a new `RetryClient` wrapping the given [`Client`].
+    /// Create a new `RetryClient` wrapping the given [`Client`] with default
+    /// settings.
     ///
     /// `max_retries` is the maximum number of additional retry attempts after
     /// the initial request. So `max_retries = 3` means up to 4 total requests.
+    ///
+    /// For finer control over backoff and jitter, use [`RetryClient::builder()`].
     pub fn new(inner: Client, max_retries: u32) -> Self {
-        Self { inner, max_retries }
+        Self {
+            inner,
+            max_retries,
+            initial_delay: DEFAULT_INITIAL_DELAY,
+            max_delay: DEFAULT_MAX_DELAY,
+            jitter: false,
+        }
+    }
+
+    /// Create a [`RetryClientBuilder`] for configuring a `RetryClient`.
+    pub fn builder(inner: Client) -> RetryClientBuilder {
+        RetryClientBuilder {
+            inner,
+            max_retries: DEFAULT_MAX_RETRIES,
+            initial_delay: DEFAULT_INITIAL_DELAY,
+            max_delay: DEFAULT_MAX_DELAY,
+            jitter: false,
+        }
     }
 
     /// Returns a reference to the inner [`Client`].
@@ -165,6 +289,21 @@ impl RetryClient {
         self.max_retries
     }
 
+    /// Returns the initial backoff delay.
+    pub fn initial_delay(&self) -> Duration {
+        self.initial_delay
+    }
+
+    /// Returns the maximum backoff delay cap.
+    pub fn max_delay(&self) -> Duration {
+        self.max_delay
+    }
+
+    /// Returns whether jitter is enabled.
+    pub fn jitter(&self) -> bool {
+        self.jitter
+    }
+
     /// Execute a [`Request`] and retry on transient failures.
     ///
     /// Returns `Ok(response)` on success, or an appropriate [`RetryError`] on
@@ -177,7 +316,7 @@ impl RetryClient {
 
         for attempt in 0..=self.max_retries {
             if attempt > 0 {
-                let backoff = Duration::from_millis(100) * 2u32.pow(attempt - 1);
+                let backoff = self.backoff_duration(attempt);
                 tokio::time::sleep(backoff).await;
             }
 
@@ -215,6 +354,27 @@ impl RetryClient {
             last: Box::new(last_error.unwrap()),
         })
     }
+
+    fn backoff_duration(&self, attempt: u32) -> Duration {
+        let base_millis = self.initial_delay.as_millis() as u64;
+        let max_millis = self.max_delay.as_millis() as u64;
+        let exp_millis = base_millis.saturating_mul(1u64 << (attempt - 1));
+        let capped_millis = exp_millis.min(max_millis);
+
+        if self.jitter && capped_millis > 0 {
+            jittered_duration(capped_millis)
+        } else {
+            Duration::from_millis(capped_millis)
+        }
+    }
+}
+
+fn jittered_duration(max_millis: u64) -> Duration {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let entropy = now.as_secs().wrapping_mul(now.subsec_nanos() as u64);
+    Duration::from_millis(entropy % max_millis)
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
