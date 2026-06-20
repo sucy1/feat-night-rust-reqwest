@@ -142,3 +142,169 @@ async fn highly_concurrent_requests_to_slow_http2_server_with_low_max_concurrent
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn retry_client_success_after_retries() {
+    let _ = env_logger::try_init();
+    let cnt = Arc::new(AtomicUsize::new(0));
+    let server = server::http(move |_req| {
+        let cnt = cnt.clone();
+        async move {
+            let attempt = cnt.fetch_add(1, Ordering::Relaxed);
+            if attempt < 2 {
+                http::Response::builder()
+                    .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Default::default())
+                    .unwrap()
+            } else {
+                http::Response::default()
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let retry_client = reqwest::retry::RetryClient::new(client, 3);
+
+    let url = format!("http://{}", server.addr());
+    let req = retry_client.inner().get(&url).build().unwrap();
+    let resp = retry_client.execute(req).await.unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(cnt.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn retry_client_exceeds_max_retries() {
+    let _ = env_logger::try_init();
+    let cnt = Arc::new(AtomicUsize::new(0));
+    let server = server::http(move |_req| {
+        let cnt = cnt.clone();
+        async move {
+            cnt.fetch_add(1, Ordering::Relaxed);
+            http::Response::builder()
+                .status(http::StatusCode::BAD_GATEWAY)
+                .body(Default::default())
+                .unwrap()
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let retry_client = reqwest::retry::RetryClient::new(client, 2);
+
+    let url = format!("http://{}", server.addr());
+    let req = retry_client.inner().get(&url).build().unwrap();
+    let err = retry_client.execute(req).await.unwrap_err();
+
+    assert!(err.is_max_retries_exceeded());
+    assert_eq!(cnt.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn retry_client_non_retryable_error() {
+    let _ = env_logger::try_init();
+    let cnt = Arc::new(AtomicUsize::new(0));
+    let server = server::http(move |_req| {
+        let cnt = cnt.clone();
+        async move {
+            cnt.fetch_add(1, Ordering::Relaxed);
+            http::Response::builder()
+                .status(http::StatusCode::NOT_FOUND)
+                .body(Default::default())
+                .unwrap()
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let retry_client = reqwest::retry::RetryClient::new(client, 3);
+
+    let url = format!("http://{}", server.addr());
+    let req = retry_client.inner().get(&url).build().unwrap();
+    let resp = retry_client.execute(req).await.unwrap();
+
+    assert_eq!(resp.status(), 404);
+    assert_eq!(cnt.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn retry_client_too_many_requests_retryable() {
+    let _ = env_logger::try_init();
+    let cnt = Arc::new(AtomicUsize::new(0));
+    let server = server::http(move |_req| {
+        let cnt = cnt.clone();
+        async move {
+            if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
+                http::Response::builder()
+                    .status(http::StatusCode::TOO_MANY_REQUESTS)
+                    .body(Default::default())
+                    .unwrap()
+            } else {
+                http::Response::default()
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let retry_client = reqwest::retry::RetryClient::new(client, 2);
+
+    let url = format!("http://{}", server.addr());
+    let req = retry_client.inner().get(&url).build().unwrap();
+    let resp = retry_client.execute(req).await.unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(cnt.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn retry_client_gateway_timeout_retryable() {
+    let _ = env_logger::try_init();
+    let cnt = Arc::new(AtomicUsize::new(0));
+    let server = server::http(move |_req| {
+        let cnt = cnt.clone();
+        async move {
+            if cnt.fetch_add(1, Ordering::Relaxed) == 0 {
+                http::Response::builder()
+                    .status(http::StatusCode::GATEWAY_TIMEOUT)
+                    .body(Default::default())
+                    .unwrap()
+            } else {
+                http::Response::default()
+            }
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let retry_client = reqwest::retry::RetryClient::new(client, 2);
+
+    let url = format!("http://{}", server.addr());
+    let req = retry_client.inner().get(&url).build().unwrap();
+    let resp = retry_client.execute(req).await.unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(cnt.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn retry_client_client_error_not_retried() {
+    let _ = env_logger::try_init();
+    let cnt = Arc::new(AtomicUsize::new(0));
+    let server = server::http(move |_req| {
+        let cnt = cnt.clone();
+        async move {
+            cnt.fetch_add(1, Ordering::Relaxed);
+            http::Response::builder()
+                .status(http::StatusCode::BAD_REQUEST)
+                .body(Default::default())
+                .unwrap()
+        }
+    });
+
+    let client = reqwest::Client::new();
+    let retry_client = reqwest::retry::RetryClient::new(client, 3);
+
+    let url = format!("http://{}", server.addr());
+    let req = retry_client.inner().get(&url).build().unwrap();
+    let resp = retry_client.execute(req).await.unwrap();
+
+    assert_eq!(resp.status(), 400);
+    assert_eq!(cnt.load(Ordering::Relaxed), 1);
+}

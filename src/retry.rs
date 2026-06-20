@@ -35,9 +35,197 @@
 //!
 //! Some common properties to check include if the request method is
 //! idempotent, or if the response status code indicates a transient error.
+//!
+//! # RetryClient
+//!
+//! For a simpler high-level retry wrapper, see [`RetryClient`], which wraps a
+//! [`Client`][crate::Client] with exponential backoff and automatic retries for
+//! common transient HTTP status codes (429, 502, 503, 504).
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+
+use crate::{Client, Error, Request, Response, StatusCode};
+
+/// Errors that can occur when using a [`RetryClient`].
+#[derive(Debug)]
+pub enum RetryError {
+    /// The request was retried [`max_retries`](RetryClient::max_retries) times
+    /// without succeeding.
+    MaxRetriesExceeded {
+        /// The maximum number of retries that were attempted.
+        max_retries: u32,
+        /// The last error (or status code) that caused the final retry to fail.
+        last: Box<RetryErrorKind>,
+    },
+    /// A non-retryable error was encountered.
+    NonRetryable(RetryErrorKind),
+}
+
+/// The specific kind of error encountered during a retry attempt.
+#[derive(Debug)]
+pub enum RetryErrorKind {
+    /// A transport-level error occurred (e.g. network failure).
+    Transport(Error),
+    /// The server responded with a status code.
+    Status(StatusCode),
+}
+
+impl fmt::Display for RetryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MaxRetriesExceeded { max_retries, last } => {
+                write!(f, "max retries ({max_retries}) exceeded: {last}")
+            }
+            Self::NonRetryable(kind) => write!(f, "non-retryable error: {kind}"),
+        }
+    }
+}
+
+impl fmt::Display for RetryErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(err) => write!(f, "transport error: {err}"),
+            Self::Status(code) => write!(f, "HTTP status {code}"),
+        }
+    }
+}
+
+impl std::error::Error for RetryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::MaxRetriesExceeded { last, .. } => match &**last {
+                RetryErrorKind::Transport(err) => Some(err),
+                RetryErrorKind::Status(_) => None,
+            },
+            Self::NonRetryable(kind) => match kind {
+                RetryErrorKind::Transport(err) => Some(err),
+                RetryErrorKind::Status(_) => None,
+            },
+        }
+    }
+}
+
+impl RetryError {
+    /// Returns true if the error is because the maximum number of retries was exceeded.
+    pub fn is_max_retries_exceeded(&self) -> bool {
+        matches!(self, Self::MaxRetriesExceeded { .. })
+    }
+
+    /// Returns true if the error is a non-retryable error.
+    pub fn is_non_retryable(&self) -> bool {
+        matches!(self, Self::NonRetryable(_))
+    }
+}
+
+/// A wrapper around a [`Client`] that automatically retries failed requests.
+///
+/// Retries use exponential backoff (100ms, 200ms, 400ms, ...) and are only
+/// attempted for responses with status codes 429, 502, 503, or 504. Other
+/// client errors (4xx) and transport errors are not retried.
+///
+/// # Example
+///
+/// ```rust
+/// # async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// let client = reqwest::Client::new();
+/// let retry_client = reqwest::retry::RetryClient::new(client, 3);
+///
+/// let req = retry_client.inner().get("https://example.com").build()?;
+/// let resp = retry_client.execute(req).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone)]
+pub struct RetryClient {
+    inner: Client,
+    max_retries: u32,
+}
+
+impl RetryClient {
+    /// Create a new `RetryClient` wrapping the given [`Client`].
+    ///
+    /// `max_retries` is the maximum number of additional retry attempts after
+    /// the initial request. So `max_retries = 3` means up to 4 total requests.
+    pub fn new(inner: Client, max_retries: u32) -> Self {
+        Self { inner, max_retries }
+    }
+
+    /// Returns a reference to the inner [`Client`].
+    ///
+    /// Use this to build requests (e.g. `retry_client.inner().get(url).build()`)
+    /// before passing them to [`execute`](Self::execute).
+    pub fn inner(&self) -> &Client {
+        &self.inner
+    }
+
+    /// Returns the maximum number of retries configured.
+    pub fn max_retries(&self) -> u32 {
+        self.max_retries
+    }
+
+    /// Execute a [`Request`] and retry on transient failures.
+    ///
+    /// Returns `Ok(response)` on success, or an appropriate [`RetryError`] on
+    /// failure.
+    pub async fn execute(
+        &self,
+        request: Request,
+    ) -> std::result::Result<Response, RetryError> {
+        let mut last_error: Option<RetryErrorKind> = None;
+
+        for attempt in 0..=self.max_retries {
+            if attempt > 0 {
+                let backoff = Duration::from_millis(100) * 2u32.pow(attempt - 1);
+                tokio::time::sleep(backoff).await;
+            }
+
+            let req = match request.try_clone() {
+                Some(r) => r,
+                None => {
+                    return Err(RetryError::NonRetryable(RetryErrorKind::Transport(
+                        crate::error::body("request body is not clonable for retry"),
+                    )));
+                }
+            };
+
+            match self.inner.execute(req).await {
+                Ok(response) => {
+                    let status = response.status();
+                    if is_retryable_status(status) && attempt < self.max_retries {
+                        last_error = Some(RetryErrorKind::Status(status));
+                        continue;
+                    }
+                    if is_retryable_status(status) {
+                        last_error = Some(RetryErrorKind::Status(status));
+                        break;
+                    }
+                    return Ok(response);
+                }
+                Err(err) => {
+                    last_error = Some(RetryErrorKind::Transport(err));
+                    return Err(RetryError::NonRetryable(last_error.unwrap()));
+                }
+            }
+        }
+
+        Err(RetryError::MaxRetriesExceeded {
+            max_retries: self.max_retries,
+            last: Box::new(last_error.unwrap()),
+        })
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
 
 use tower::retry::budget::{Budget as _, TpsBudget as Budget};
 
